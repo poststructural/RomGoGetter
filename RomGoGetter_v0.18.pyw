@@ -62,12 +62,23 @@ NON_GAME_EXTS = {
     '.tmp', '.bak', '.lnk', '.url', '.exe', '.dll', '.so',
 }
 CHUNK_SIZE    = 1024 * 1024
-MAX_PARALLEL  = 3
+MAX_PARALLEL  = 8
 MAX_RETRIES   = 3
 STUCK_TIMEOUT = 60
 
+# Retention for the rolling (timestamp, cumulative-bytes) series behind the
+# overall speed/ETA readout. One value only: two different windows written by
+# two writers meant the shorter prune silently won and the longer one never
+# applied, so the reported speed jittered with the more frequent writer.
+DL_WINDOW_SECS = 10.0
+
+# Bound every metadata round-trip. An unbounded HEAD can wedge a download slot
+# forever when a host accepts the connection but never answers.
+HEADERS_TIMEOUT = 15
+CACHE_FLUSH_INTERVAL = 5.0
+
 APP_NAME      = 'RomGoGetter'
-APP_VER       = 'v0.17'
+APP_VER       = 'v0.18'
 SETTINGS_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     f'{APP_NAME}_settings.json'
@@ -1010,7 +1021,7 @@ def fetch_lolroms_filenames(url: str) -> tuple[list, str | None]:
 def get_remote_headers(url: str, headers: dict) -> dict:
     try:
         req = urllib.request.Request(url, headers=headers, method='HEAD')
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=HEADERS_TIMEOUT) as resp:
             return {k.lower(): v for k, v in resp.headers.items()}
     except Exception:
         return {}
@@ -1807,6 +1818,16 @@ COMPAT_SOURCES = {
 class App:
     def __init__(self):
         self.settings = load_settings()
+
+        # Download-run cache batching state; rebound per run by _start_download
+        self._etag_cache_run  = None
+        self._etag_cache_lock = None
+        self._etag_cache_path = None
+        self._size_cache_run  = None
+        self._size_cache_lock = None
+        self._size_cache_dir  = ''
+        self._cache_dirty     = {'etag': False, 'size': False}
+        self._cache_last_flush = time.time()
 
         self.root = tk.Tk()
         self.root.title(f'{APP_NAME}  {APP_VER}')
@@ -7549,19 +7570,28 @@ class App:
 
     # ── Download engine ───────────────────────────────────────────────────────
 
+    def _dl_push_window(self, now: float, total_dl: float):
+        """Append one sample to the speed series, pruning only when needed.
+
+        Must be called with ``self.dl_lock`` held. Pruning rebuilds the list, so
+        doing it per chunk made the per-MiB path O(window) for no benefit: the
+        readout that consumes the series refreshes at 2 Hz, so pruning once the
+        oldest sample actually leaves the window is enough.
+        """
+        self.dl_window.append((now, total_dl))
+        if now - self.dl_window[0][0] > DL_WINDOW_SECS:
+            cutoff = now - DL_WINDOW_SECS
+            self.dl_window = [(t, b) for t, b in self.dl_window if t >= cutoff]
+
     def update_slot(self, slot: int, filename: str, downloaded: int, total: int):
         with self.dl_lock:
             prev = self.dl_slots.get(slot)
             self.dl_slots[slot] = (filename, downloaded, total)
             if prev is None or downloaded > prev[1]:
                 self.dl_slot_last_progress[slot] = time.time()
-            # Feed speed window for overall ETA (used by aria2c engine too)
             total_dl = self.dl_completed_bytes + sum(
                 dl for _, dl, _ in self.dl_slots.values())
-            now = time.time()
-            self.dl_window.append((now, total_dl))
-            cutoff = now - 10
-            self.dl_window = [(t, b) for t, b in self.dl_window if t >= cutoff]
+            self._dl_push_window(time.time(), total_dl)
 
     def complete_slot(self, slot: int, nbytes: int, skipped=False, failed=False, fname=''):
         with self.dl_lock:
@@ -7601,15 +7631,21 @@ class App:
             with self.dl_lock:
                 in_prog = sum(dl for _, dl, _ in self.dl_slots.values())
                 total   = self.dl_completed_bytes + in_prog
-                self.dl_window.append((now, total))
-                cutoff  = now - 60
-                self.dl_window = [(t, b) for t, b in self.dl_window if t >= cutoff]
+                self._dl_push_window(now, total)
             time.sleep(1.0)
 
     def _watchdog_loop(self):
         stuck_timeout = self.stuck.get()
         while self.dl_running:
             time.sleep(5)
+            # Re-read per iteration: the setting is editable mid-run, and a value
+            # captured once before the loop would never see the change. Tk vars
+            # are not thread-safe, so a failed read keeps the previous value
+            # instead of killing the watchdog thread outright.
+            try:
+                stuck_timeout = self.stuck.get()
+            except Exception:
+                pass
             if not self.dl_pause_event.is_set():
                 with self.dl_lock:
                     now = time.time()
@@ -7631,6 +7667,32 @@ class App:
                         cb()
                     except Exception:
                         pass
+
+    def _flush_caches(self, force=False):
+        """Persist the etag/size caches, at most once per CACHE_FLUSH_INTERVAL.
+
+        save_*_cache rewrites the whole file, so calling it per downloaded file
+        is O(n^2) across a batch and serialises every worker on the cache lock.
+        Batch the writes instead; callers force a final flush when the run ends.
+        """
+        now = time.time()
+        if not force and now - getattr(self, '_cache_last_flush', 0) < CACHE_FLUSH_INTERVAL:
+            return
+        self._cache_last_flush = now
+        dirty = getattr(self, '_cache_dirty', None)
+        if not dirty or not any(dirty.values()):
+            return
+        try:
+            if dirty.get('size') and getattr(self, '_size_cache_run', None) is not None:
+                save_size_cache(self._size_cache_dir, self._size_cache_run,
+                                self._size_cache_lock)
+            if dirty.get('etag') and getattr(self, '_etag_cache_run', None) is not None:
+                save_etag_cache(self._etag_cache_path, self._etag_cache_run,
+                                self._etag_cache_lock)
+        except Exception as ex:
+            self._debug(f"cache flush failed: {type(ex).__name__}: {ex}")
+        dirty['size'] = False
+        dirty['etag'] = False
 
     def _download_file(self, slot, fname, url, dest_path, headers,
                        expected_size, etag_cache, cache_lock, cache_path,
@@ -7716,6 +7778,7 @@ class App:
         for attempt in range(1, max_retries + 1):
             cancel_event = threading.Event()
             current_resp = [None]
+            resp_etag    = ''
             self._debug(f"[slot {slot}] attempt {attempt}: {url}")
 
             def on_stuck():
@@ -7746,6 +7809,7 @@ class App:
                     self._debug(f"[slot {slot}] HTTP {resp.status} "
                                 f"content-length={cl or '?'}")
                     content_length = int(cl) if cl else 0
+                    resp_etag    = (resp.headers.get('ETag') or '').strip()
                     total      = expected_size or content_length
                     downloaded = resume_pos
                     mode       = 'ab' if resume_pos > 0 else 'wb'
@@ -7781,14 +7845,16 @@ class App:
                 if size_cache is not None and size_lock is not None and content_length:
                     with size_lock:
                         size_cache[fname] = content_length
-                    save_size_cache(dest_dir, size_cache, size_lock)
+                    self._cache_dirty['size'] = True
 
-                rh   = get_remote_headers(url, headers)
-                etag = rh.get('etag')
-                if etag:
+                # The ETag rides along on the GET we already made. A follow-up
+                # HEAD here doubled the request count for every single file.
+                if resp_etag:
                     with cache_lock:
-                        etag_cache[fname] = etag
-                    save_etag_cache(cache_path, etag_cache, cache_lock)
+                        etag_cache[fname] = resp_etag
+                    self._cache_dirty['etag'] = True
+
+                self._flush_caches()
 
                 self.complete_slot(slot, expected_size or downloaded, fname=fname)
                 return True, fname
@@ -7843,6 +7909,15 @@ class App:
         size_cache  = load_size_cache(dest_dir)
         size_lock   = threading.Lock()
         headers     = make_headers(access, secret)
+
+        self._etag_cache_run   = etag_cache
+        self._etag_cache_lock  = cache_lock
+        self._etag_cache_path  = cache_path
+        self._size_cache_run   = size_cache
+        self._size_cache_lock  = size_lock
+        self._size_cache_dir   = dest_dir
+        self._cache_dirty      = {'etag': False, 'size': False}
+        self._cache_last_flush = time.time()
 
         for slot in range(20):
             if slot < max_par:
@@ -8330,6 +8405,7 @@ class App:
                     time.sleep(0.5)
 
             self.dl_running = False
+            self._flush_caches(force=True)
             self.root.after(0, self._dl_done)
 
         threading.Thread(target=check_and_run, daemon=True).start()
